@@ -29,11 +29,18 @@ Similar to lscpu, but
  - gives advice on what to change to enable more perf features
 
  - (TBD) better reporting of heterogeneous/asymmetric systems
+ 
+Extended to support macOS in addition to Linux.
 """
 
 from __future__ import print_function
 
 import os, sys, platform, subprocess, multiprocessing, json, datetime, struct
+
+# Detect operating system early
+_is_linux = sys.platform.startswith('linux')
+_is_macos = sys.platform == 'darwin'
+_is_arm = (platform.machine() in ["armv8l", "aarch64", "arm64"])
 
 # import gzip for reading /proc/config.gz
 try:
@@ -46,12 +53,11 @@ import cpulist
 import strcolor
 from strcolor import colorize
 
-_is_arm = (platform.machine() in ["armv8l", "aarch64"])
-
 o_verbose = 0
 
 
 def file_data(fn):
+    """Read file contents, returns None if file doesn't exist."""
     s = None
     if os.path.isfile(fn):
         with open(fn) as f:
@@ -60,6 +66,7 @@ def file_data(fn):
 
 
 def file_int(fn):
+    """Read integer from file."""
     d = file_data(fn)
     return int(d) if d is not None else None
 
@@ -86,7 +93,10 @@ def is_superuser():
 def kernel_config_file():
     """
     Return the filename of the (compressed or uncompressed) kernel config file, or None.
+    Linux only.
     """
+    if not _is_linux:
+        return None
     if os.path.exists("/proc/config.gz"):
         return "/proc/config.gz"
     bconf = "/boot/config-" + platform.release()
@@ -99,7 +109,10 @@ def kernel_config():
     """
     Return a map containing the current kernel configuration variables:
       { "CONFIG_XYZ": "y", ... }
+    Linux only.
     """
+    if not _is_linux:
+        return None
     fn = kernel_config_file()
     if fn is None:
         return None
@@ -190,23 +203,29 @@ def find_file_in_tree(d, fn):
 def iomem_areas(toplevel=False):
     """
     Return the names of areas described in /proc/iomem. As non-root, we don't see the addresses.
+    Linux only.
     """
+    if not _is_linux:
+        return []
     areas = {}
-    with open("/proc/iomem") as f:
-        for ln in f:
-            if toplevel and ln.startswith(' '):
-                continue
-            area = ln.strip().split(' : ')[1]
-            areas[area] = True
+    try:
+        with open("/proc/iomem") as f:
+            for ln in f:
+                if toplevel and ln.startswith(' '):
+                    continue
+                area = ln.strip().split(' : ')[1]
+                areas[area] = True
+    except:
+        return []
     return areas.keys()
 
 
 def acpi_irqs():
     """
     Get the IRQ numbers for PMU, SPE and TRBE from the APIC table.
-    Not applicable to non-Arm, or to DT systems.
+    Not applicable to non-Arm, or to DT systems. Linux only.
     """
-    if not _is_arm:
+    if not _is_arm or not _is_linux:
         return None
     if not is_superuser():
         return None
@@ -263,18 +282,57 @@ def arm_arch(s):
     return arch
 
 
+def get_macos_cpu_info():
+    """Get CPU information on macOS using sysctl."""
+    info = {}
+    try:
+        # Get CPU brand
+        (out, _) = run_cmd("sysctl -n machdep.cpu.brand_string")
+        info['brand'] = out.decode().strip()
+        
+        # Get core counts
+        (out, _) = run_cmd("sysctl -n hw.physicalcpu")
+        info['physical_cores'] = int(out.decode().strip())
+        
+        (out, _) = run_cmd("sysctl -n hw.logicalcpu")
+        info['logical_cores'] = int(out.decode().strip())
+        
+        # Get cache sizes
+        for cache_level in ['l1icachesize', 'l1dcachesize', 'l2cachesize', 'l3cachesize']:
+            try:
+                (out, _) = run_cmd(f"sysctl -n hw.{cache_level}")
+                info[cache_level] = int(out.decode().strip())
+            except:
+                pass
+                
+        # Get memory size
+        (out, _) = run_cmd("sysctl -n hw.memsize")
+        info['memsize'] = int(out.decode().strip())
+        
+    except Exception as e:
+        if o_verbose:
+            print(f"Error getting macOS CPU info: {e}", file=sys.stderr)
+    return info
+
+
 class System:
     """
     Miscellaneous information about a complete system.
     """
     def __init__(self):
-        self.system = cpulist.system()
-        if _is_arm:
+        self.system = cpulist.System()
+        if _is_arm and _is_linux:
             self.arm_arch = arm_arch(self)
-        self.kernel_config = kernel_config()
+        else:
+            self.arm_arch = None
+        self.kernel_config = kernel_config() if _is_linux else None
         self.cached_vulnerabilities = None
         self.cached_irqs = None
         self._perf_max_counters = None
+        if _is_macos:
+            self.macos_info = get_macos_cpu_info()
+        else:
+            self.macos_info = {}
 
     def cpu_types(self):
         """
@@ -282,7 +340,11 @@ class System:
         entry for heterogeneous (big.LITTLE) systems.
         It is not indexed by CPU number.
         """
-        return self.system.spec_to_cpulist.keys()
+        if _is_linux:
+            return self.system.spec_to_cpulist.keys()
+        elif _is_macos:
+            # For macOS, return a simplified version
+            return [self.macos_info.get('brand', 'Unknown CPU')]
 
     def architecture(self):
         if _is_arm and self.arm_arch is not None:
@@ -298,6 +360,12 @@ class System:
         """
         Return a free-format string describing the distribution.
         """
+        if _is_macos:
+            import platform
+            mac_ver = platform.mac_ver()
+            return f"macOS {mac_ver[0]}"
+        
+        # Linux distributions
         s = file_data("/etc/redhat-release")
         if s is not None:
             s = s.replace("Red Hat Enterprise Linux", "RHEL")
@@ -324,11 +392,13 @@ class System:
     def get_kernel_version(self):
         """
         Get kernel version, as a string, e.g. "6.5.1-rc7" returns "6.5.1"
+        For macOS, returns the Darwin kernel version.
         """
         s = platform.release()
-        ix = s.find('-')
-        if ix >= 0:
-            s = s[:ix]
+        if _is_linux:
+            ix = s.find('-')
+            if ix >= 0:
+                s = s[:ix]
         return s
 
     def get_kernel_maj_min(self):
@@ -339,9 +409,13 @@ class System:
         return (int(v[0]), int(v[1]))
 
     def is_kernel_at_least(self, v):
+        if not _is_linux:
+            return False
         return self.get_kernel_maj_min() >= v
 
     def get_kernel_config(self, var, default=None):
+        if not _is_linux:
+            return default
         assert var.startswith("CONFIG_")
         if self.kernel_config is not None:
             if var in self.kernel_config:
@@ -355,7 +429,10 @@ class System:
         """
         Check if a loadable kernel module is present in /lib/modules.
         Caller must know the full path (starting with "kernel").
+        Linux only.
         """
+        if not _is_linux:
+            return False
         assert ko.endswith(".ko")
         mdir = "/lib/modules/" + platform.release()
         return find_file_in_tree(mdir, ko)
@@ -365,6 +442,14 @@ class System:
         Even if cache info isn't available under /sys/bus/cpu, we ought to be
         able to get cache line size.
         """
+        if _is_macos:
+            try:
+                (out, _) = run_cmd("sysctl -n hw.cachelinesize")
+                return int(out.decode().strip())
+            except:
+                return None
+        
+        # Linux
         try:
             r = backtick("getconf LEVEL1_DCACHE_LINESIZE")
         except FileNotFoundError:
@@ -373,10 +458,15 @@ class System:
         return int(r)
 
     def get_libc_version(self):
+        if _is_macos:
+            # macOS uses its own libc
+            return "macOS libc"
         lv = platform.libc_ver()
         return "%s %s" % (lv[0], lv[1])
 
     def get_cpu_count(self, online_only=True):
+        if _is_macos:
+            return self.macos_info.get('logical_cores', multiprocessing.cpu_count())
         # Get the number of online CPUs
         n1 = self.system.n_cpus(online_only=online_only)
         if online_only:
@@ -388,7 +478,10 @@ class System:
         """
         Arm: get the IRQ numbers for performance features. This tells us whether
         the features are exposed by firmware (or hypervisor, in the case of a guest).
+        Linux only.
         """
+        if not _is_linux:
+            return {}
         if self.cached_irqs is None:
             irqs = acpi_irqs()
             if irqs is None:
@@ -403,11 +496,15 @@ class System:
         return s in self.irqs()
 
     def perf_max_counters(self):
+        if not _is_linux:
+            return None
         if self._perf_max_counters is None:
             self._perf_max_counters = perf_max_counters()
         return self._perf_max_counters
 
     def vulnerabilities(self):
+        if not _is_linux:
+            return {}
         if self.cached_vulnerabilities is None:
             self.cached_vulnerabilities = {}
             vd = "/sys/devices/system/cpu/vulnerabilities"
@@ -422,6 +519,8 @@ class System:
         return self.cached_vulnerabilities
 
     def is_KPTI_enabled(self):
+        if not _is_linux:
+            return None
         for vm in self.vulnerabilities().values():
             if vm is None:
                 return None
@@ -430,6 +529,8 @@ class System:
         return False
 
     def get_lockdown(self):
+        if not _is_linux:
+            return None
         ld = self.get_kernel_config("CONFIG_LSM")
         if ld is not None:
             if ld[0] == '"':
@@ -442,7 +543,10 @@ class System:
         Check if this system has an Arm CMN interconnect, by looking at /proc/iomem.
         There seems to be no better way than looking for specific ACPI ids.
         We'll assume that if a system does have CMN, it will be homogeneous.
+        Linux only.
         """
+        if not _is_linux:
+            return (None, 0)
         itype = None
         n = 1
         for a in iomem_areas(toplevel=True):
@@ -461,7 +565,10 @@ class System:
     def has_CMN_interconnect(self):
         """
         Return true if the system has an Arm CMN interconnect of any kind.
+        Linux only.
         """
+        if not _is_linux:
+            return False
         if has_event_source("arm_cmn_0"):
             # If the arm-cmn PMU driver is enabled, there must be a CMN.
             return True
@@ -473,6 +580,8 @@ class System:
         return self.get_kernel_config("CONFIG_MPAM") == "y"
 
     def has_resctrl(self):
+        if not _is_linux:
+            return False
         return os.path.exists("/sys/fs/resctrl")
 
     def cpu_has_SPE(self):
@@ -481,7 +590,10 @@ class System:
         This is not exposed as a HWCAP and we can't infer it from architecture level,
         because mobile cores tend not to have it. We have to do it by model name/number.
         Also report (by returning -1) if the implementation is known to be biased.
+        Linux only.
         """
+        if not _is_linux or not _is_arm:
+            return 0
         spe_type = 0       # not present
         for ct in self.cpu_types():
             if ct.str_full().startswith("Arm Neoverse"):
@@ -496,6 +608,9 @@ class System:
 
 
 def kernel_build_dir(check=True):
+    """Linux only."""
+    if not _is_linux:
+        return None
     dir = "/lib/modules/" + platform.release() + "/build"
     if check and not os.path.isdir(dir):
         return None
@@ -505,7 +620,10 @@ def kernel_build_dir(check=True):
 def pyperf_installed():
     """
     Check if we can use perf events, using the pyperf module.
+    Linux only.
     """
+    if not _is_linux:
+        return None
     try:
         sys.path.append(os.path.join(os.path.dirname(__file__), "pyperf"))
         import perf_enum, perf_attr, perf_events
@@ -541,6 +659,7 @@ def is_exec_shell_script(file):
 def perf_binary():
     """
     Get the canonical location of the perf binary. This might not exist.
+    Linux only.
 
     /usr/bin/perf is usually a redirector script, but it's possible that perf
     was built by hand and copied to this location.
@@ -548,6 +667,8 @@ def perf_binary():
     # If $PATH contains a redirector script, return the actual install path.
     # Otherwise assume it's a user-installed binary and honour that path.
     """
+    if not _is_linux:
+        return None
     cmd = "which perf"
     (out, err) = run_cmd(cmd)
     path = out.decode().strip()
@@ -558,8 +679,11 @@ def perf_binary():
 
 
 def perf_binary_imports(lib):
+    """Linux only."""
+    if not _is_linux:
+        return False
     perf_bin = perf_binary()
-    if not os.path.exists(perf_bin):
+    if not perf_bin or not os.path.exists(perf_bin):
         return False
     p = subprocess.Popen(["ldd", perf_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     (out, err) = p.communicate()
@@ -575,6 +699,8 @@ def perf_installed():
     Check whether perf command-line tools are installed.
     """
     global g_perf_installed
+    if not _is_linux:
+        return False
     if g_perf_installed is not None:
         return g_perf_installed
     # Run a very simple "perf" subcommand - don't use "perf stat" as this may fail
@@ -587,20 +713,9 @@ def perf_installed():
 def perf_max_counters():
     """
     Find out how many hardware PMU counters are available, by creating successively larger groups.
-    As non-weak groups (not marked with 'W'), these should not fall back to ungrouped.
-    But perf won't report failure to create a group via the return code,
-    so we have to process the output.
-
-    Note: this may under-report if there is other perf activity on the system,
-    e.g. a privileged user running a perf command that pins system-wide counters.
-
-    Currently this depends on perf tools being installed.
-    We could make it more robust by using perf_event_open (via ctypes).
-
-    We use instructions as a proxy for general-purpose counters.
-    The dedicated cycle counter is not included.
+    Linux only.
     """
-    if not perf_installed():
+    if not _is_linux or not perf_installed():
         return None
     for i in range(1, 31):
         # Use braces to ensure that counters are scheduled as a group.
@@ -613,10 +728,16 @@ def perf_max_counters():
 
 
 def perf_event_paranoid():
+    """Linux only."""
+    if not _is_linux:
+        return None
     return file_int("/proc/sys/kernel/perf_event_paranoid")
 
 
 def kptr_restrict():
+    """Linux only."""
+    if not _is_linux:
+        return None
     try:
         return file_int("/proc/sys/kernel/kptr_restrict")
     except Exception:
@@ -624,20 +745,23 @@ def kptr_restrict():
 
 
 def has_event_source(s):
+    """Linux only."""
+    if not _is_linux:
+        return False
     # /sys/bus/event_source/devices contains links to /sys/devices,
     # for those devices which provide events
     return os.path.exists("/sys/bus/event_source/devices/" + s)
 
 
 def perf_precise_sampling(s):
-    if platform.machine() == "x86_64":
+    if platform.machine() == "x86_64" and _is_linux:
         if s.system.has_cpu_feature("pebs"):
             return "PEBS"
     return None
 
 
 def perf_noninvasive_sampling(s):
-    if _is_arm:
+    if _is_arm and _is_linux:
         if has_event_source("arm_spe_0"):
             return "SPE"
         # It might be disabled because kpti is enabled
@@ -649,6 +773,8 @@ def perf_hardware_trace(s):
     Return true if the platform supports non-invasive program flow tracing,
     e.g. Arm ETM/ETE, or Intel PT.
     """
+    if not _is_linux:
+        return None
     if platform.machine() == "x86_64":
         if s.system.has_cpu_feature("intel_pt"):
             return "PT"
@@ -661,13 +787,19 @@ def perf_hardware_trace(s):
 
 
 def perf_user_access(s):
+    """Linux only."""
+    if not _is_linux:
+        return None
     return file_int("/proc/sys/kernel/perf_user_access")
 
 
 def perf_interconnect(s):
     """
     Return true if interconnect performance metrics are available, None if unknown.
+    Linux only.
     """
+    if not _is_linux:
+        return None
     if _is_arm:
         if s.has_CMN_interconnect():
             return has_event_source("arm_cmn_0")
@@ -678,6 +810,9 @@ def perf_interconnect(s):
 
 
 def boot_info_type():
+    """Linux only."""
+    if not _is_linux:
+        return None
     s = None
     # Either /sys/firmware/acpi or /proc/acpi seems to work as a test for ACPI.
     # /proc/acpi is often empty though.
@@ -693,6 +828,13 @@ def cache_info():
     """
     Report what kind of information is available about cache geometry.
     """
+    if _is_macos:
+        # Check if we have cache info from sysctl
+        if 'l1dcachesize' in get_macos_cpu_info():
+            return "size"
+        return None
+    
+    # Linux
     # sc = "/sys/bus/cpu/devices/cpu0/cache"
     sc = "/sys/devices/system/cpu/cpu0/cache"
     if os.path.isdir(sc):
@@ -718,14 +860,16 @@ def has_atomics(s):
     """
     if platform.machine() == "x86_64":
         return True
-    else:
+    elif _is_linux:
         return s.has_cpu_feature("atomics")
+    else:
+        return None
 
 
 def kernel_uses_atomics(s):
     if not has_atomics(s.system):
         return False
-    if platform.machine() == "aarch64":
+    if platform.machine() == "aarch64" and _is_linux:
         if s.kernel_config is not None:
             return s.kernel_config_enabled("CONFIG_ARM64_LSE_ATOMICS")
         else:
@@ -737,9 +881,10 @@ def kernel_uses_atomics(s):
 def kernel_hugepages(s, skip_zero=False):
     """
     Return a list of (page size, nr_hugepages) configured to the kernel.
-    It's tempting to read /proc/sys/vm/nr_hugepages, but this only reports
-    pages of a specific size.
+    Linux only.
     """
+    if not _is_linux:
+        return
     # return file_int("/proc/sys/vm/nr_hugepages")
     hpdir = "/sys/kernel/mm/hugepages"
     if not os.path.exists(hpdir):
@@ -755,6 +900,8 @@ def kernel_hugepages(s, skip_zero=False):
 
 
 def kernel_hugepages_str(s, skip_zero=False):
+    if not _is_linux:
+        return "n/a (macOS)"
     huge_pages = list(kernel_hugepages(s, skip_zero=skip_zero))
     if huge_pages:
         return ", ".join(["%s: %u" % (sz, nr) for (sz, nr) in huge_pages])
@@ -764,9 +911,10 @@ def kernel_hugepages_str(s, skip_zero=False):
 def kernel_thp(s):
     """
     Return the enablement state of transparent huge pages.
-    If the kernel has been built with CONFIG_TRANSPARENT_HUGEPAGE=n the file
-    below will not exist.
+    Linux only.
     """
+    if not _is_linux:
+        return None
     if not s.kernel_config_enabled("CONFIG_TRANSPARENT_HUGEPAGE"):
         return None
     hps = file_data("/sys/kernel/mm/transparent_hugepage/enabled")
@@ -787,16 +935,21 @@ def lockdown_str(ld):
 
 def kernel_supports_bpf(s):
     """
-    Check the kernel config for CONFIG_BPF - There might be other BPF config options we might want to check
+    Check the kernel config for CONFIG_BPF
+    Linux only.
     """
+    if not _is_linux:
+        return None
     return s.kernel_config_enabled("CONFIG_BPF")
 
 
 def bpftool_installed(s):
     """
     Check whether the bpftool is installed and what it supports.
-    On some systems it might exist as a script informing users how to install.
+    Linux only.
     """
+    if not _is_linux:
+        return None
     cmd = "/usr/sbin/bpftool"
     if os.path.exists(cmd):
         (out, err) = run_cmd(cmd + " -V")
@@ -813,8 +966,16 @@ def bpftool_installed(s):
 
 def bpftrace_installed(s):
     """
-    Check whether the bpftrace tool is installed
+    Check whether the bpftrace tool is installed.
     """
+    if _is_macos:
+        # Check for dtrace on macOS instead
+        cmd = "/usr/sbin/dtrace"
+        if os.path.exists(cmd):
+            return "dtrace available"
+        return None
+    
+    # Linux
     cmd = "/usr/bin/bpftrace"
     if os.path.exists(cmd):
         (out, err) = run_cmd(cmd + " -V")
@@ -841,12 +1002,11 @@ def vulnerabilities_str(vl):
 def advice(s):
     """
     Give some advice about system changes that would improve observability.
-
-    Advice may make assumptions about the user's intended use case,
-    and their level of privilege. E.g. it may say things like
-      "to enable performance analysis of the kernel, rebuild with CONFIG..."
-    For some users this might not be either appropriate or actionable.
+    Linux-specific advice only.
     """
+    if not _is_linux:
+        return
+    
     if False:
         if len(list(kernel_hugepages(s, skip_zero=True))) == 0:
             yield ("huge pages not enabled", [])
@@ -861,9 +1021,9 @@ def advice(s):
         # ensure perf is built with OpenCSD
         if _is_arm and not perf_binary_has_opencsd():
             yield ("perf tools cannot decode hardware trace", ["build with CORESIGHT=1"])
-    if perf_event_paranoid() > 0:
+    if perf_event_paranoid() and perf_event_paranoid() > 0:
         yield ("System-level events can only be monitored by privileged users", ["sysctl kernel.perf_event_paranoid=0"])
-    if perf_event_paranoid() <= 3 and not s.perf_max_counters():
+    if perf_event_paranoid() and perf_event_paranoid() <= 3 and not s.perf_max_counters():
         corrs = []
         if _is_arm and not s.has_irq("PMU"):
             corrs.append("ensure APIC table describes PMU interrupt")
@@ -926,82 +1086,124 @@ def show(s):
     print("  Collected:           %s" % (datetime.datetime.now().isoformat(' ')))
     print("  Script version:      %s" % (datetime.datetime.fromtimestamp(os.path.getmtime(__file__)).isoformat(' ')))
     print("  Running as root:     %s" % (colorize(is_superuser())))
+    print("  Operating System:    %s" % ("macOS" if _is_macos else "Linux"))
+    
     # Hardware features
     print("System hardware:")
     print("  Architecture:        %s" % (s.architecture()))
     print("  CPUs:                %s" % (s.get_cpu_count()))
-    print("  CPU types:           %s" % (", ".join(["%u x %s" % (len(cl), ct.str_full()) for (ct, cl) in s.system.spec_to_cpulist.items()])))
+    
+    if _is_macos:
+        info = s.macos_info
+        print("  CPU:                 %s" % info.get('brand', 'Unknown'))
+        print("  Physical cores:      %s" % info.get('physical_cores', 'Unknown'))
+        print("  Logical cores:       %s" % info.get('logical_cores', 'Unknown'))
+    else:
+        print("  CPU types:           %s" % (", ".join(["%u x %s" % (len(cl), ct.str_full()) for (ct, cl) in s.system.spec_to_cpulist.items()])))
+    
     # Show a summary of all the caches.
     print("  cache info:          %s" % (colorize(cache_info())))
     print("  cache line size:     %s" % (colorize_redzero(s.get_cache_line_size())))
-    caches = {}
-    for c in s.system.caches():
-        ct = "%s %s" % (c.type_str(), c.geometry_str())
-        if ct not in caches:
-            caches[ct] = 0
-        caches[ct] += 1
-    print("  Caches:")
-    for ct in sorted(caches.keys()):
-        print("    %u x %s" % (caches[ct], ct))
-    print("  System memory:       %s" % (cpulist.memsize_str(s.system.phys_mem)))
+    
+    if _is_macos:
+        info = s.macos_info
+        print("  Caches:")
+        if 'l1icachesize' in info:
+            print("    L1I:               %s" % cpulist.memsize_str(info['l1icachesize']))
+        if 'l1dcachesize' in info:
+            print("    L1D:               %s" % cpulist.memsize_str(info['l1dcachesize']))
+        if 'l2cachesize' in info:
+            print("    L2:                %s" % cpulist.memsize_str(info['l2cachesize']))
+        if 'l3cachesize' in info:
+            print("    L3:                %s" % cpulist.memsize_str(info['l3cachesize']))
+        print("  System memory:       %s" % cpulist.memsize_str(info.get('memsize', 0)))
+    else:
+        caches = {}
+        for c in s.system.caches():
+            ct = "%s %s" % (c.type_str(), c.geometry_str())
+            if ct not in caches:
+                caches[ct] = 0
+            caches[ct] += 1
+        print("  Caches:")
+        for ct in sorted(caches.keys()):
+            print("    %u x %s" % (caches[ct], ct))
+        print("  System memory:       %s" % (cpulist.memsize_str(s.system.phys_mem)))
+    
     print("  Atomic operations:   %s" % (colorize(has_atomics(s.system))))
-    (itype, n) = s.system_interconnect()
-    print("  interconnect:        %s x %u" % (colorize(itype), n))
-    n_nodes = s.system.n_nodes()
-    print("  NUMA nodes:          %u" % n_nodes)
-    if not s.kernel_config_enabled("CONFIG_NUMA"):
-        print(" (CONFIG_NUMA=n)", end="")
-    if n_nodes > 1:
-        for node in range(n_nodes):
-            print("    node %u:            size: %10skB, cpu_list: %s" % (node, s.system.numa_nodes[node][0], s.system.numa_nodes[node][1]))
-    print("  Sockets:             %u" % (s.system.n_packages()))
-    # Kernel features
+    
+    if _is_linux:
+        (itype, n) = s.system_interconnect()
+        print("  interconnect:        %s x %u" % (colorize(itype), n))
+        n_nodes = s.system.n_nodes()
+        print("  NUMA nodes:          %u" % n_nodes)
+        if not s.kernel_config_enabled("CONFIG_NUMA"):
+            print(" (CONFIG_NUMA=n)", end="")
+        if n_nodes > 1:
+            for node in range(n_nodes):
+                print("    node %u:            size: %10skB, cpu_list: %s" % (node, s.system.numa_nodes[node][0], s.system.numa_nodes[node][1]))
+        print("  Sockets:             %u" % (s.system.n_packages()))
+    
+    # Kernel/OS features
     print("OS configuration:")
     print("  Kernel:              %s" % (s.get_kernel_version()))
-    print("  config:              %s" % (colorize(kernel_config_file())))
-    #print("  32-bit support:      %s" % (colorize(s.kernel_config_enabled("CONFIG_COMPAT"))))
-    print("  build dir:           %s" % (colorize(kernel_build_dir())))
-    print("  uses atomics:        %s" % (colorize(kernel_uses_atomics(s))))
-    print("  huge pages:          %s" % (kernel_hugepages_str(s)))
-    print("  transparent HP:      %s" % (kernel_thp(s) or "disabled"))
-    if _is_arm:
-        print("  MPAM configured:     %s" % (colorize(s.has_MPAM())))
-    print("  resctrl:             %s" % (colorize(s.has_resctrl())))
+    
+    if _is_linux:
+        print("  config:              %s" % (colorize(kernel_config_file())))
+        print("  build dir:           %s" % (colorize(kernel_build_dir())))
+        print("  uses atomics:        %s" % (colorize(kernel_uses_atomics(s))))
+        print("  huge pages:          %s" % (kernel_hugepages_str(s)))
+        print("  transparent HP:      %s" % (kernel_thp(s) or "disabled"))
+        if _is_arm:
+            print("  MPAM configured:     %s" % (colorize(s.has_MPAM())))
+        print("  resctrl:             %s" % (colorize(s.has_resctrl())))
+    
     print("  Distribution:        %s" % (s.get_distribution()))
     print("  libc version:        %s" % (s.get_libc_version()))
-    print("  boot info:           %s" % (colorize(boot_info_type())))
-    print("  KPTI enforced:       %s" % (s.is_KPTI_enabled()))
-    print("  Lockdown:            %s" % (lockdown_str(s.get_lockdown())))
-    print("  Mitigations:         %s" % (vulnerabilities_str(s.vulnerabilities())))
-    # Perf features
+    
+    if _is_linux:
+        print("  boot info:           %s" % (colorize(boot_info_type())))
+        print("  KPTI enforced:       %s" % (s.is_KPTI_enabled()))
+        print("  Lockdown:            %s" % (lockdown_str(s.get_lockdown())))
+        print("  Mitigations:         %s" % (vulnerabilities_str(s.vulnerabilities())))
+    
+    # Performance features
     print("Performance features:")
-    perf_inst = perf_installed()
-    print("  perf tools:          %s" % (colorize(perf_inst)))
-    if perf_inst:
-        print("  perf installed at:   %s" % (perf_binary()))
-    print("  perf with OpenCSD:   %s" % (colorize(perf_binary_has_opencsd())))
-    print("  perf counters:       %s" % (s.perf_max_counters()))
-    print("  perf sampling:       %s" % (colorize_greenred(perf_noninvasive_sampling(s))))
-    print("  perf HW trace:       %s" % (colorize_greenred(perf_hardware_trace(s))))
-    print("  perf paranoid:       %s" % (perf_event_paranoid()))   # 0 is not bad, it's good
-    print("  kptr_restrict:       %s" % (kptr_restrict()))
-    print("  perf in userspace:   %s" % (colorize_abled(perf_user_access(s))))
-    print("  interconnect perf:   %s" % (colorize_greenred(perf_interconnect(s))))
-    print("  /proc/kcore:         %s" % (colorize(os.path.exists("/proc/kcore"))))
-    print("  /dev/mem:            %s" % (colorize(os.path.exists("/dev/mem"))))
-    print("  eBPF:")
-    print("    kernel configured for BPF: %s" % (colorize_greenred(kernel_supports_bpf(s))))
-    bpftool = bpftool_installed(s)
-    print("    bpftool installed:         %s" % (colorize(bpftool is not None)))
-    if bpftool is not None:
-        print("      %s" % colorize(bpftool))
+    
+    if _is_linux:
+        perf_inst = perf_installed()
+        print("  perf tools:          %s" % (colorize(perf_inst)))
+        if perf_inst:
+            print("  perf installed at:   %s" % (perf_binary()))
+        print("  perf with OpenCSD:   %s" % (colorize(perf_binary_has_opencsd())))
+        print("  perf counters:       %s" % (s.perf_max_counters()))
+        print("  perf sampling:       %s" % (colorize_greenred(perf_noninvasive_sampling(s))))
+        print("  perf HW trace:       %s" % (colorize_greenred(perf_hardware_trace(s))))
+        print("  perf paranoid:       %s" % (perf_event_paranoid()))   # 0 is not bad, it's good
+        print("  kptr_restrict:       %s" % (kptr_restrict()))
+        print("  perf in userspace:   %s" % (colorize_abled(perf_user_access(s))))
+        print("  interconnect perf:   %s" % (colorize_greenred(perf_interconnect(s))))
+        print("  /proc/kcore:         %s" % (colorize(os.path.exists("/proc/kcore"))))
+        print("  /dev/mem:            %s" % (colorize(os.path.exists("/dev/mem"))))
+        print("  eBPF:")
+        print("    kernel configured for BPF: %s" % (colorize_greenred(kernel_supports_bpf(s))))
+        bpftool = bpftool_installed(s)
+        print("    bpftool installed:         %s" % (colorize(bpftool is not None)))
+        if bpftool is not None:
+            print("      %s" % colorize(bpftool))
+    else:
+        print("  dtrace/Instruments:  %s" % (colorize(bpftrace_installed(s) is not None)))
+    
     print("    bpftrace installed:        %s" % (bpftrace_installed(s)))
 
 
 def print_advice(s):
     """
     Print helpful advice about changes that could improve performance observability.
+    Linux only.
     """
+    if not _is_linux:
+        return
+    
     printed = False
     for (obs, acts) in advice(s):
         if not printed:
@@ -1031,8 +1233,18 @@ if __name__ == "__main__":
     if opts.advice:
         print_advice(S)
     if opts.config:
-        for (k, d) in kernel_config().items():
-            print("  %-30s = %s" % (k, d))
+        if _is_linux:
+            kc = kernel_config()
+            if kc:
+                for (k, d) in kc.items():
+                    print("  %-30s = %s" % (k, d))
+            else:
+                print("  Kernel config not available")
+        else:
+            print("  Kernel config is Linux-specific")
     if opts.vulnerabilities:
-        for (k, d) in S.vulnerabilities().items():
-            print("  %-20s %s" % (k, d))
+        if _is_linux:
+            for (k, d) in S.vulnerabilities().items():
+                print("  %-20s %s" % (k, d))
+        else:
+            print("  Vulnerability reporting is Linux-specific")

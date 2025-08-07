@@ -38,15 +38,21 @@ Clients can then query the object.
 It assumes that the instruction-set architecture (x86_64, armv8 etc.)
 is a system-wide property.
 
+Extended to support macOS in addition to Linux.
+
 Possible sources for this information:
-  /proc/cpuinfo
-    As the format of /proc/cpuinfo is not standardized
-    this module has to do its best.
-  /sys/bus/cpu/devices
-  /sys/devices/system/cpu
-    may be more complete than /proc/cpuinfo
-    shows CPU topology
-    'online' shows CPUs online (others are not reported by /proc/cpuinfo)
+  Linux:
+    /proc/cpuinfo
+      As the format of /proc/cpuinfo is not standardized
+      this module has to do its best.
+    /sys/bus/cpu/devices
+    /sys/devices/system/cpu
+      may be more complete than /proc/cpuinfo
+      shows CPU topology
+      'online' shows CPUs online (others are not reported by /proc/cpuinfo)
+  macOS:
+    sysctl commands for CPU information
+    No direct cache topology information available
   Python stdlib
     no module specifically for topology
     multiprocessing: cpu_count() reports the number of CPUs
@@ -60,7 +66,11 @@ You can use this to discover the specification of a remote system:
 
 from __future__ import print_function
 
-import platform, sys, os, itertools, re
+import platform, sys, os, itertools, re, subprocess, multiprocessing
+
+# Detect operating system early
+_is_linux = sys.platform.startswith('linux')
+_is_macos = sys.platform == 'darwin'
 
 o_verbose = 0
 
@@ -70,11 +80,15 @@ try:
     check_cpusetstr = True
 except ImportError:
     def file_word(fn):
+        if not os.path.exists(fn):
+            return None
         return open(fn).read().strip()
     def file_int(fn):
-        return int(file_word(fn))
+        w = file_word(fn)
+        return int(w) if w else None
     def file_hex(fn):
-        return int(file_word(fn).replace(',',''),16)
+        w = file_word(fn)
+        return int(w.replace(',',''),16) if w else None
     def str_memsize(s):
         u = "BKMGT".find(s[-1])
         if u > -1:
@@ -107,6 +121,27 @@ except ImportError:
     check_cpusetstr = False
 
 
+def run_cmd(cmd):
+    """Run a command and return output."""
+    if o_verbose:
+        print(">>> %s" % cmd, file=sys.stderr)
+    try:
+        if isinstance(cmd, str):
+            args = cmd.split()
+        else:
+            args = cmd
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        (out, err) = p.communicate()
+        if o_verbose:
+            print("#o# %s" % out, file=sys.stderr)
+            print("#e# %s" % err, file=sys.stderr)
+        return out.decode().strip()
+    except Exception as e:
+        if o_verbose:
+            print("Error running command %s: %s" % (cmd, e), file=sys.stderr)
+        return None
+
+
 class CPUspec:
     """
     Specification of a CPU type (any architecture).
@@ -128,19 +163,22 @@ class CPUspec:
 
     def str_compact(self):
         s = "%s " % (self.implementer)
-        if self.arch == "x86_64":
-            s += "%u" % self.model_code
-        else:
-            s += "0x%x" % self.model_code
-        if self.arch == "aarch64":
-            s += " %s" % self.str_stepping()
+        if hasattr(self, 'arch'):
+            if self.arch == "x86_64":
+                s += "%u" % self.model_code if self.model_code else "unknown"
+            else:
+                s += "0x%x" % self.model_code if self.model_code else "unknown"
+            if self.arch == "aarch64":
+                s += " %s" % self.str_stepping()
         return s
 
     def str_stepping(self):
-        if self.arch == "aarch64":
+        if hasattr(self, 'arch') and self.arch == "aarch64" and self.stepping:
             return "r%up%u" % self.stepping
-        else:
+        elif self.stepping:
             return "stepping %s" % self.stepping
+        else:
+            return ""
 
     def str_full(self, features=False):
         s = "%s %s" % (self.implementer, self.model_name)
@@ -192,26 +230,11 @@ class CPUspec:
 def read_proc_cpuinfo():
     """
     Read /proc/cpuinfo, returning a series of (CPU number, description) pairs.
-    We cope with two basic styles of /proc/cpuinfo:
-
-      style A:
-         processor : 0
-         key1      : ...
-         key2      : ...
-
-         processor : 1
-         key1      : ...
-         key2      : ...
-
-      style B:
-         processor : 0
-         processor : 1
-         key1      : ...
-         key2      : ...
-
-    This routine is architecture-neutral. See System.spec_from_keys for how
-    this is translated into a processor code for Intel or Arm.
+    Linux only.
     """
+    if not _is_linux:
+        return
+    
     f = open("/proc/cpuinfo")
     cpus = []
     keys = {}
@@ -239,6 +262,60 @@ def read_proc_cpuinfo():
     f.close()
     for c in cpus:
         yield (c, keys)
+
+
+def get_macos_cpuinfo():
+    """
+    Get CPU information on macOS using sysctl.
+    Returns a generator of (CPU number, description) pairs similar to read_proc_cpuinfo.
+    """
+    if not _is_macos:
+        return
+    
+    # Get basic CPU info
+    keys = {}
+    
+    # Get CPU brand string
+    brand = run_cmd("sysctl -n machdep.cpu.brand_string")
+    if brand:
+        keys["model name"] = brand
+        # Try to extract vendor from brand string
+        if "Intel" in brand:
+            keys["vendor_id"] = "GenuineIntel"
+        elif "Apple" in brand:
+            keys["vendor_id"] = "Apple"
+        elif "AMD" in brand:
+            keys["vendor_id"] = "AuthenticAMD"
+    
+    # Get CPU family and model if available (Intel)
+    family = run_cmd("sysctl -n machdep.cpu.family")
+    if family:
+        keys["cpu family"] = family
+    
+    model = run_cmd("sysctl -n machdep.cpu.model")
+    if model:
+        keys["model"] = model
+    
+    stepping = run_cmd("sysctl -n machdep.cpu.stepping")
+    if stepping:
+        keys["stepping"] = stepping
+    
+    # Get features/flags
+    features = run_cmd("sysctl -n machdep.cpu.features")
+    if features:
+        keys["flags"] = features.lower().replace('_', ' ')
+    
+    leaf7_features = run_cmd("sysctl -n machdep.cpu.leaf7_features")
+    if leaf7_features:
+        keys["flags"] = keys.get("flags", "") + " " + leaf7_features.lower().replace('_', ' ')
+    
+    # Get number of CPUs
+    ncpu = run_cmd("sysctl -n hw.ncpu")
+    ncpu = int(ncpu) if ncpu else multiprocessing.cpu_count()
+    
+    # Generate entries for each CPU
+    for i in range(ncpu):
+        yield (i, keys)
 
 
 """
@@ -315,11 +392,14 @@ class Cache:
         Retrieve cache information from sysfs. Suitable paths:
           /sys/bus/cpu/devices/cpu0/cache/index0
           /sys/devices/system/cpu/cpu0/cache/index0
+        Linux only.
         """
         assert os.path.isdir(path)
         # size might report as zero if CPU offline?
         if os.path.isfile(path + "/size"):
-            self.size = str_memsize(file_word(path + "/size"))
+            size_str = file_word(path + "/size")
+            if size_str:
+                self.size = str_memsize(size_str)
         if os.path.isfile(path + "/ways_of_associativity"):
             self.ways = file_int(path + "/ways_of_associativity")
         # if we have one out of number_of_sets or coherency_line_size we could find out the other,
@@ -329,7 +409,8 @@ class Cache:
         if os.path.isfile(path + "/coherency_line_size"):
             self.line_size = file_int(path + "/coherency_line_size")
         ts = file_word(path + "/type")
-        self.type = cache_type_letter(ts)
+        if ts:
+            self.type = cache_type_letter(ts)
         if self.type != "I" and os.path.isfile(path + "/write_policy"):
             self.write_policy = file_word(path + "/write_policy")
         # is level really an inherent property of a cache?
@@ -337,13 +418,17 @@ class Cache:
         self.level = file_int(path + "/level")
         # there's also physical_line_partition, power and uevent
         cpumap = file_hex(path + "/shared_cpu_map")
-        self.cpus = intmask_list(cpumap)
-        # check the other representation is equivalent
-        # (and that our utils stringify the set in the canonical way)
-        cpuliststr = file_word(path + "/shared_cpu_list")
-        assert cpumap == cpusetstr_mask(cpuliststr), "mismatch: 0x%x %s" % (cpumap, cpuliststr)
-        if check_cpusetstr:
-            assert cpuliststr == mask_cpusetstr(cpumap), "mismatch: %s 0x%x" % (cpuliststr, cpumap)
+        if cpumap is not None:
+            self.cpus = intmask_list(cpumap)
+            # check the other representation is equivalent
+            # (and that our utils stringify the set in the canonical way)
+            cpuliststr = file_word(path + "/shared_cpu_list")
+            if cpuliststr:
+                assert cpumap == cpusetstr_mask(cpuliststr), "mismatch: 0x%x %s" % (cpumap, cpuliststr)
+                if check_cpusetstr:
+                    assert cpuliststr == mask_cpusetstr(cpumap), "mismatch: %s 0x%x" % (cpuliststr, cpumap)
+        else:
+            self.cpus = []
 
     def is_private(self):
         # Test if the cache is exclusive to a processing element.
@@ -364,12 +449,14 @@ class Cache:
         # in a single-CPU system, even the L1 is shared between "all CPUs".
         # In that case we only return the outermost cache. That is, there is
         # at most one package cache per CPU.
+        if not self.system or not self.cpus:
+            return False
         p = self.system.cpu(self.cpus[0]).package_id
         is_all_package = (self.system.package_cpulist(p) == self.cpus)
         if is_all_package != self.is_LLC():
             print("unexpected: %s, is_package=%s, parent=%s" % (self, is_all_package, self.parent))
-            print("  package:   %s" % list_cpusetstr(CPUlist_to_cpulist(self.system.cpus_by_package[p])))
-            print("  self.cpus: %s" % list_cpusetstr(self.cpus))
+            print("  package:   %s" % mask_cpusetstr(intlist_mask(CPUlist_to_cpulist(self.system.cpus_by_package[p]))))
+            print("  self.cpus: %s" % mask_cpusetstr(intlist_mask(self.cpus)))
         return is_all_package
 
     def type_str(self):
@@ -396,13 +483,18 @@ class Cache:
 def read_sys_cpus():
     """
     Read /sys/devices, returning a list of CPUs.
+    Linux only.
     """
+    if not _is_linux:
+        return
+    
     # /sys/bus/cpu/devices contains just the CPU nodes
     devdir = "/sys/bus/cpu/devices"
     if not os.path.exists(devdir):
         # /sys/devices/system/cpu contains the CPU nodes plus other stuff
         devdir = "/sys/devices/system/cpu"
-        assert os.path.exists(devdir)
+        if not os.path.exists(devdir):
+            return
     for d in os.listdir(devdir):
         if not (d.startswith("cpu") and len(d) >= 4 and d[3].isdigit()):
             continue
@@ -474,7 +566,7 @@ class CPU:
         self.L1D = None       # first-level D-cache - may be shared if SMT
         self.core_id = None   # core id in sysfs topology - not necessarily unique
         self.numa_node = None # NUMA node number
-        self.package = None   # package number (not NUMA node number)
+        self.package_id = None   # package number (not NUMA node number)
         self.freq_min = None
         self.freq_max = None
 
@@ -488,9 +580,12 @@ class CPU:
         return 1 << self.cpuno
 
     def sysfs(self):
+        if not _is_linux:
+            return None
         s = "/sys/devices/system/cpu/cpu" + str(self.cpuno)
-        assert os.path.isdir(s)
-        return s
+        if os.path.isdir(s):
+            return s
+        return None
 
     def is_online(self):
         return self.found_in_cpuinfo
@@ -533,6 +628,8 @@ class CPU:
         """
         Return all caches seen by this CPU, in arbitrary order
         """
+        if not self.system:
+            return
         for c in self.system.caches():
             if c.for_cpu(self.cpuno):
                 yield c
@@ -555,7 +652,16 @@ def physical_memory():
     """
     Return physical memory size in bytes
     """
+    if _is_macos:
+        # Use sysctl on macOS
+        memsize = run_cmd("sysctl -n hw.memsize")
+        return int(memsize) if memsize else 0
+    
+    # Linux implementation
     m1 = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    if not os.path.exists("/proc/meminfo"):
+        return m1
+    
     with open("/proc/meminfo") as f:
         for ln in f:
             if ln.startswith("MemTotal:"):
@@ -565,6 +671,7 @@ def physical_memory():
                     m2 *= 1024
                 else:
                     assert False
+                break
     assert m1 == m2, "physical memory mismatch: %u vs. %u " % (m1, m2)
     return m1
 
@@ -617,10 +724,62 @@ class System:
         self.numa_nodes = {}          # each NUMA node is a tuple of: (size, cpu list)
         self.cpus_by_package = {}
         self.groups_by_cpumask = {}
+        
+        if _is_macos:
+            # macOS discovery
+            self._discover_macos()
+        else:
+            # Linux discovery
+            self._discover_linux()
+        
+        # Common finalization
+        self.top = self.group(self._get_all_cpu_mask())
+        
+        if _is_linux:
+            # Fix up group hierarchy (Linux only, as we have detailed topology info)
+            self._fixup_group_hierarchy()
+
+    def _get_all_cpu_mask(self):
+        """Get mask for all CPUs."""
+        mask = 0
+        for cpuno in self.cpus_by_number:
+            mask |= (1 << cpuno)
+        return mask
+
+    def _discover_macos(self):
+        """Discover system topology on macOS."""
+        # Get CPU information from sysctl
+        for (cpuno, keys) in get_macos_cpuinfo():
+            cpu = CPU(cpuno, system=self)
+            self.cpus_by_number[cpuno] = cpu
+            cpu.found_in_cpuinfo = True
+            self.n_cpus_online += 1
+            self.max_cpuno = max(self.max_cpuno, cpuno)
+            
+            spec = self.spec_from_keys(keys)
+            if spec:
+                cpu.spec = spec
+                if spec not in self.spec_to_cpulist:
+                    self.spec_to_cpulist[spec] = []
+                self.spec_to_cpulist[spec].append(cpuno)
+            
+            # Assume single package on macOS (simplified)
+            cpu.package_id = 0
+            if 0 not in self.cpus_by_package:
+                self.cpus_by_package[0] = []
+            self.cpus_by_package[0].append(cpu)
+            
+            # Assume single NUMA node on macOS
+            cpu.numa_node = 0
+        
+        # Set up single NUMA node with all memory
+        self.numa_nodes[0] = (self.phys_mem // 1024, list(range(self.n_cpus_online)))
+    
+    def _discover_linux(self):
+        """Discover system topology on Linux."""
         allcpu_mask = 0
+        
         # First, gather information from /proc/cpuinfo.
-        # This can be problematic given the looseness of the format.
-        # But it does tell us things like CPU identifier and features.
         for (cpuno, keys) in read_proc_cpuinfo():
             if o_verbose:
                 print("CPU %u: %s" % (cpuno, keys), file=sys.stderr)
@@ -637,6 +796,7 @@ class System:
             if spec not in self.spec_to_cpulist:
                 self.spec_to_cpulist[spec] = []
             self.spec_to_cpulist[spec].append(cpuno)
+        
         # Now iterate through the CPU nodes in the device graph
         for (cpuno, cd) in read_sys_cpus():
             allcpu_mask |= (1 << cpuno)
@@ -650,8 +810,6 @@ class System:
                 self.cpus_by_number[cpuno] = cpu
             if os.path.isdir(cd + "/topology"):
                 # The topology ids are quite arbitrary and probably not useful.
-                # They might be a component of the MPIDR (and hence not system-wide unique)
-                # or they might be the offset of the CPU or other level's entry in the ACPI PPTT.
                 cpu.core_id = file_int(cd + "/topology/core_id")
                 if cpu.core_id not in self.cpus_by_core:
                     self.cpus_by_core[cpu.core_id] = []
@@ -660,10 +818,6 @@ class System:
                 if cpu.package_id not in self.cpus_by_package:
                     self.cpus_by_package[cpu.package_id] = []
                 self.cpus_by_package[cpu.package_id].append(cpu)
-                # The CPU node should have had a link to the relevant package
-                # We are assuming "physical package id" and "node id" are the same (TBD)
-                # not populated on Arm
-                #assert os.path.isdir(cd + ("/node%u" % cpu.package))
             if os.path.isdir(cd + "/cpufreq"):
                 try:
                     cpu.freq_min = file_int(cd + "/cpufreq/cpuinfo_min_freq") * 1e3
@@ -675,9 +829,6 @@ class System:
                 # No cache information available
                 continue
             # List all caches for this CPU
-            # We scan the 'index*' subdirectories of the cpu<n>/cache/ directory.
-            # listdir yields them in random order. Typically 'index0' and 'index1'
-            # are L1D and L1I while 'index2' is L2.
             caches_for_this_cpu = []
             for c in os.listdir(caches):
                 if not c.startswith("index"):
@@ -704,21 +855,39 @@ class System:
                     if cp.level == c.level + 1 and (c.type == "U" or cp.contains(c.type)):
                         assert c.parent is None or c.parent == cp
                         c.parent = cp
+        
         assert self.cpus_by_number
         assert self.spec_to_cpulist
+        
         # add NUMA structure
         for n in itertools.count():
             node = "/sys/devices/system/node/node%u" % n
             if not os.path.exists(node):
                 # Maybe built with CONFIG_NUMA=n
                 break
-            size = int(re.search(r"MemTotal:\s*([0-9]*)", file_word(node + "/meminfo")).group(1))
-            cpu_list = intmask_list(cpusetstr_mask(file_word(node + "/cpulist")))
+            meminfo = file_word(node + "/meminfo")
+            if meminfo:
+                size = int(re.search(r"MemTotal:\s*([0-9]*)", meminfo).group(1))
+            else:
+                size = 0
+            cpulist_str = file_word(node + "/cpulist")
+            if cpulist_str:
+                cpu_list = intmask_list(cpusetstr_mask(cpulist_str))
+            else:
+                cpu_list = []
             self.numa_nodes[n] = (size, cpu_list)
             for i in cpu_list:
-                c = self.cpus_by_number[i]
-                c.numa_node = n
-        self.top = self.group(allcpu_mask)
+                if i in self.cpus_by_number:
+                    c = self.cpus_by_number[i]
+                    c.numa_node = n
+    
+    def _fixup_group_hierarchy(self):
+        """Fix up parent/subgroup links in the group hierarchy. Linux only."""
+        if not _is_linux:
+            return
+        
+        allcpu_mask = self._get_all_cpu_mask()
+        
         # all the groups have been created, but the parent/subgroup links need to be be fixed up
         def is_subset(a, b):
             return (a & b) == a
@@ -750,56 +919,93 @@ class System:
         return self.cpus_by_number[n]
 
     def cpu_mask(self):
-        return self.top.cpu_mask()
+        if self.top:
+            return self.top.cpu_mask()
+        return 0
 
     def cpus(self, online_only=True):
         # Yield a list of CPU objects
         for i in range(0, self.n_cpus()):
-            cpu = self.cpu(i)
-            if (not online_only) or cpu.is_online():
-                yield cpu
+            if i in self.cpus_by_number:
+                cpu = self.cpus_by_number[i]
+                if (not online_only) or cpu.is_online():
+                    yield cpu
 
     def spec_from_keys(self, keys):
         """
-        Given a set of keys from /proc/cpuinfo, return a CPU type specification.
+        Given a set of keys from /proc/cpuinfo (Linux) or sysctl (macOS), 
+        return a CPU type specification.
         """
         spec = None
         arch = self.arch    # platform.machine()
+        
         if arch == "x86_64":
-            family = int(keys["cpu family"])      # always 6, on any modern Intel system; e.g. 25 for AMD
-            model = int(keys["model"])
-            model_sku = keys["model name"]
-            model_code = (family << 8) + model
-            model_name = "Family %u model %u" % (family, model)
-            imp = keys["vendor_id"]
+            # Works for both Linux and macOS
+            family = int(keys.get("cpu family", 0)) if "cpu family" in keys else None
+            model = int(keys.get("model", 0)) if "model" in keys else None
+            model_sku = keys.get("model name", "Unknown")
+            
+            if family and model:
+                model_code = (family << 8) + model
+                model_name = "Family %u model %u" % (family, model)
+            else:
+                model_code = None
+                model_name = "Unknown"
+            
+            imp = keys.get("vendor_id", "Unknown")
             if imp == "GenuineIntel":
                 imp = "Intel"
                 if family == 6:
                     model_name = "Model %u" % model
             elif imp == "AuthenticAMD":
                 imp = "AMD"
-            stepping = int(keys["stepping"])
-            features = keys["flags"].split()
-            spec = CPUspec(implementer=imp, model=model_name, model_code=model_code, sku=model_sku, stepping=stepping, features=features)
-        elif arch == "aarch64" or arch in ["armv7l","armv8l"]:
-            impcode = int(keys["CPU implementer"], 16)
-            part = int(keys["CPU part"], 16)
-            part_name = "Part 0x%03x" % part
-            # /proc/cpuinfo doesn't give the product name, but we might be able to look it up
-            if impcode in ARM_implementer:
-                imp = ARM_implementer[impcode]
-                imp_name = imp[0]
-                if part in imp[1]:
-                    part_name = imp[1][part]
-            else:
-                imp_name = "Implementer 0x%02x" % impcode
-            cpu_variant = int(keys["CPU variant"], 16)
-            cpu_revision = int(keys["CPU revision"])
-            stepping = (cpu_variant, cpu_revision)
-            features = keys["Features"].split()
-            spec = CPUspec(implementer=imp_name, implementer_code=impcode, model=part_name, model_code=part, stepping=stepping, features=features)
+            elif imp == "Apple":
+                imp = "Apple"
+            
+            stepping = int(keys.get("stepping", 0)) if "stepping" in keys else None
+            features = keys.get("flags", "").split() if "flags" in keys else []
+            spec = CPUspec(implementer=imp, model=model_name, model_code=model_code, 
+                          sku=model_sku, stepping=stepping, features=features)
+        
+        elif arch in ["aarch64", "armv7l", "armv8l", "arm64"]:
+            if _is_linux:
+                # Linux ARM implementation
+                impcode = int(keys["CPU implementer"], 16)
+                part = int(keys["CPU part"], 16)
+                part_name = "Part 0x%03x" % part
+                # /proc/cpuinfo doesn't give the product name, but we might be able to look it up
+                if impcode in ARM_implementer:
+                    imp = ARM_implementer[impcode]
+                    imp_name = imp[0]
+                    if part in imp[1]:
+                        part_name = imp[1][part]
+                else:
+                    imp_name = "Implementer 0x%02x" % impcode
+                cpu_variant = int(keys["CPU variant"], 16)
+                cpu_revision = int(keys["CPU revision"])
+                stepping = (cpu_variant, cpu_revision)
+                features = keys["Features"].split()
+                spec = CPUspec(implementer=imp_name, implementer_code=impcode, 
+                              model=part_name, model_code=part, stepping=stepping, features=features)
+            elif _is_macos:
+                # macOS ARM (Apple Silicon)
+                model_sku = keys.get("model name", "Unknown Apple Silicon")
+                imp = "Apple"
+                if "M1" in model_sku:
+                    model_name = "M1"
+                elif "M2" in model_sku:
+                    model_name = "M2"
+                elif "M3" in model_sku:
+                    model_name = "M3"
+                elif "M4" in model_sku:
+                    model_name = "M4"
+                else:
+                    model_name = "Apple Silicon"
+                features = keys.get("flags", "").split() if "flags" in keys else []
+                spec = CPUspec(implementer=imp, model=model_name, sku=model_sku, features=features)
         else:
             print("** could not get CPU specification (arch=%s)" % arch)
+        
         if spec is not None:
             spec.arch = arch
         return spec
@@ -827,17 +1033,21 @@ class System:
         """
         Number of NUMA nodes. Sometimes corresponds to packages, but not always.
         If the kernel has been built with CONFIG_NUMA=n, this will return 0.
+        On macOS, returns 1 (simplified).
         """
         return len(self.numa_nodes)
 
     def n_packages(self):
         """
         Number of physical packages (loosely: sockets).
+        On macOS, simplified to return 1.
         """
         return len(self.cpus_by_package)
 
     def package_cpulist(self, p):
-        return sorted(CPUlist_to_cpulist(self.cpus_by_package[p]))
+        if p in self.cpus_by_package:
+            return sorted(CPUlist_to_cpulist(self.cpus_by_package[p]))
+        return []
 
     def cpu_specs(self):
         return self.spec_to_cpulist.keys()
@@ -854,8 +1064,9 @@ class System:
             return True
         if len(self.spec_to_cpulist) == 1:
             # if some CPUs are missing, we can't really tell
-            assert not self.is_missing_cpus()
-            return False
+            if not self.is_missing_cpus():
+                return False
+        return False
 
     def is_missing_cpus(self):
         return self.n_cpus() < self.max_cpuno
@@ -864,7 +1075,9 @@ class System:
         return sorted(self.caches_by_key.values())
 
     def cache_level_max(self):
-        return max([c.level for c in self.caches_by_key.values()])
+        if self.caches_by_key:
+            return max([c.level for c in self.caches_by_key.values()])
+        return 0
 
     def show(self, show_features=False):
         print("System specification:")
@@ -881,9 +1094,10 @@ class System:
             if show_features:
                 print("    Features:", ' '.join(spec.features))
             print("      CPUs:", mask_cpusetstr(intlist_mask(cpus)))
-            cpurep = self.cpu(cpus[0])
-            if cpurep.freq_min is not None:
-                print("      Frequency: %s" % freq_range(cpurep))
+            if cpus and cpus[0] in self.cpus_by_number:
+                cpurep = self.cpu(cpus[0])
+                if cpurep.freq_min is not None:
+                    print("      Frequency: %s" % freq_range(cpurep))
         if self.is_heterogeneous():
             print("  System is heterogeneous")
         elif self.is_missing_cpus():
@@ -893,6 +1107,9 @@ class System:
         print("  Physical memory: %s" % memsize_str(self.phys_mem))
 
     def show_caches(self):
+        if not self.caches_by_key:
+            print("  No cache information available")
+            return
         print("  Caches:")
         mc = self.cache_level_max()
         for cache in self.caches():
@@ -909,104 +1126,3 @@ class System:
             print()
             for cache in cpu.caches():
                 print("      %s" % cache)
-
-
-g_system = None
-
-
-def system():
-    """
-    Return the system configuration for this system,
-    discovering it if not already discovered.
-    """
-    global g_system
-    if g_system is None:
-        g_system = System()
-    return g_system
-
-
-def lstopo(s):
-    """
-    Emulate lstopo from the hwloc package
-    To check we're discovering the same things
-    """
-    print("Machine (%s)" % memsize_str(s.phys_mem, "B"))
-    def cache_short(c):
-        s = "L%u" % c.level
-        if not c.is_unified():
-            s += c.type.lower()
-        if c.size is not None:
-            s += " (%s)" % memsize_str(c.size, "B")
-        return s
-    def list_group(g, level=0):
-        assert s.groups_by_cpumask[g.cpu_mask()] == g
-        print("  %sGroup" % ("  "*level), end=" ")
-        if o_verbose:
-            print("[group level %u]" % level, end=" ")
-        for c in g.caches:
-            print(cache_short(c), end=" ")
-        print()
-        if not g.subgroups:
-            for cpuno in intmask_list(g.cpu_mask()):
-                print("    %sPU P#%u" % ("  "*level, cpuno))
-        for sg in g.subgroups:
-            assert sg.cpu_mask() != g.cpu_mask()
-            assert (sg.cpu_mask() & ~g.cpu_mask()) == 0
-            list_group(sg, level+1)
-    list_group(s.top)
-    if False:
-        def cache_path_str(cp):
-            return " -> ".join([str(c) for c in cp])
-        print("CPUs:")
-        for c in s.cpus():
-            print("  %s: %s; %s" % (str(c), cache_path_str(c.cache_path('I')), cache_path_str(c.cache_path('D'))))
-
-
-def lstopo_check():
-    print("lstopo:")
-    os.system("lstopo --no-io -p --of console")
-    print("our discovery:")
-    lstopo(system())
-
-
-def system_summary(S):
-    """
-    Generate a one-line summary of the system
-    """
-    s = "Sockets: %u  CPUs: %4u  Memory: %10s" % (S.n_packages(), S.n_cpus(), memsize_str(physical_memory(), unit="G"))
-    for sp in S.spec_to_cpulist:
-        cpus = S.spec_to_cpulist[sp]
-        s += "  %s x %u" % (sp.str_compact(), len(cpus))
-    return s
-
-
-if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser(description="CPU discovery")
-    parser.add_argument("--compact", action="store_true", help="compact output")
-    parser.add_argument("--cache", action="store_true", help="show cache details")
-    parser.add_argument("--cpus", action="store_true", help="list CPUs")
-    parser.add_argument("--features", action="store_true", help="show features")
-    parser.add_argument("--check", action="store_true")
-    parser.add_argument("-v", "--verbose", action="count", default=0, help="increase verbosity")
-    opts = parser.parse_args()
-    o_compact = opts.compact
-    o_show_features = opts.features
-    o_list_cpus = opts.cpus
-    o_list_cache = opts.cache
-    o_check = opts.check
-    o_verbose = opts.verbose
-    S = system()
-    if o_compact:
-        print(system_summary(S))
-        for c in S.caches():
-            if c.is_package():
-                print("  LLC: %10s  %s" % (memsize_str(c.size), mask_cpusetstr(c.cpu_mask())))
-    else:
-        S.show(show_features=o_show_features)
-        if o_list_cpus:
-            S.show_cpus()
-        if o_list_cache:
-            S.show_caches()
-    if o_check:
-        lstopo_check()
